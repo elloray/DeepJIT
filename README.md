@@ -6,6 +6,8 @@ DeepJIT handles the JIT infrastructure so that kernel libraries can focus on the
 
 **Main authors:** [@guyan364](https://github.com/guyan364), [@kurisu6912](https://github.com/kurisu6912), [@LyricZhao](https://github.com/LyricZhao).
 
+See [adaptive inference experiments](docs/adaptive/PROGRESS.md) for the optional hardware profiler, offline dense Qwen2 validation and [reproduction commands](docs/adaptive/BENCHMARKS.md). Run `python -m deep_jit.adaptive --help` from the repository root. Model weights are local only.
+
 ## Features
 
 - **CUDA and Ascend backends:** use `deep_jit::Runtime<deep_jit::CUDA>` or `deep_jit::Runtime<deep_jit::Ascend>` with the same compile/load/launch workflow.
