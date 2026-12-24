@@ -12,6 +12,7 @@ import sys
 import time
 
 from coreai import authoring as ai, runtime as rt
+from .recovery import FunctionLoadError, open_functions
 import numpy as np
 
 
@@ -99,7 +100,10 @@ class Executable:
         self.errors = {}
         for name, states in graph["entries"].items():
             try:
-                fn = model.load_function(name)
+                try:
+                    fn = model.load_function(name)
+                except RuntimeError as err:
+                    raise FunctionLoadError(name, err) from err
                 if set(fn.desc.state_names) != set(states):
                     raise ValueError(f"{name} state descriptor mismatch: {fn.desc.state_names} vs {states}")
                 for key, schema in states.items():
@@ -143,8 +147,12 @@ def load(directory, device, toolchain, debug):
     # only while opening the model. Inference requires no filesystem lock.
     with (Path(directory) / ".committed").open("rb") as marker:
         fcntl.flock(marker, fcntl.LOCK_EX)
-        model = asyncio.run(rt.AIModel.load(Path(directory) / "model.aimodel", options))
-        result = Executable(model, graph, device)
+        def open_model():
+            model = asyncio.run(rt.AIModel.load(Path(directory) / "model.aimodel", options))
+            return Executable(model, graph, device)
+
+        result, record = open_functions(device, directory, open_model)
+        result.recovery = record
     if debug:
         print("Core AI loaded", directory, device, time.perf_counter() - start, "s", file=sys.stderr)
     return result

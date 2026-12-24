@@ -97,12 +97,13 @@ def specialized_entries(entries, inputs, configs):
 
 class Runtime:
     """One C++ Runtime and memory cache per device preference, shared graph storage."""
-    def __init__(self, *, prefix="COREAI", extra_signature="", device=None):
+    def __init__(self, *, prefix="COREAI", extra_signature="", device=None, recovery_dir=None):
         import _deep_jit_coreai
         if device not in (None, "auto", "default", "cpu", "ane", "gpu"):
             raise ValueError("invalid device")
         self._native = _deep_jit_coreai.Runtime(str(Path(__file__).resolve().parent),
                                                prefix, extra_signature, device or "")
+        self._recovery_dir = Path(recovery_dir).resolve() if recovery_dir is not None else None
         self._lock = threading.Lock()
         self.compiler_info = json.loads(self._native.compiler_info)
 
@@ -116,7 +117,8 @@ class Runtime:
             built = True
             return builder(spec, weights, flags)
 
-        with self._lock:
+        from .recovery import scope
+        with self._lock, scope(self._recovery_dir):
             result, hit = self._native.compile(source, build,
                                                None if options is None else canonical(options),
                                                load, canonical(extra_meta))
@@ -130,7 +132,14 @@ class Runtime:
         return await asyncio.to_thread(self._compile, graph, options, extra_meta, False)
 
     async def load(self, directory):
-        return await asyncio.to_thread(self._native.load, str(directory))
+        from .recovery import scope
+        with scope(self._recovery_dir):
+            return await asyncio.to_thread(self._native.load, str(directory))
+
+    def load_recovery(self, kernel):
+        """Diagnostics from the kernel's original load, including on memory hits."""
+        record = kernel._executable.recovery
+        return dict(record) if record is not None else None
 
     def require(self, kernel, *entries):
         """Check the whole operation before allocating mutable request state."""
