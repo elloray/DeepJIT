@@ -130,3 +130,29 @@ def test_options_and_metadata(monkeypatch):
             await jit.load(path)
 
     asyncio.run(run())
+
+
+def test_partial_shape_family_and_descriptor():
+    from examples.coreai.probes import graph as probe_graph
+
+    async def run():
+        j = Runtime(device="gpu")
+        shape = lambda n: (1, 32, 1, n)
+        g = probe_graph("twice", shape(-1), static_shapes={
+            "main": {f"s{n}": {"x": shape(n)} for n in (31, 33)}})
+        # Fault injection at the SDK boundary. The asset lacks this declared entry.
+        g.entries["absent"] = {}
+        k, _ = await j.compile(g.freeze())
+        assert set(j.entry_errors(k)) == {"absent"}
+        with pytest.raises(RuntimeError, match="absent"):
+            j.require(k, "main_s31", "absent")
+        j.require(k, "main_s31", "main_s33")
+        for n in (31, 33):
+            name = f"main_s{n}"
+            x = np.arange(64*n, dtype=np.int16).reshape(shape(2*n)).astype(np.float16)[..., ::-2]
+            b = j.bind(k, {"x": x}, mode="descriptor", entry=name)["x"]
+            assert b.packed
+            out = await j.launch(k, {"x": b.value}, entry=name)
+            np.testing.assert_array_equal(out["y"].numpy(), x+x)
+
+    asyncio.run(run())
