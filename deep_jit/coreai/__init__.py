@@ -20,6 +20,7 @@ class Graph:
     inputs: dict
     entries: dict
     weights: dict
+    constraints: dict | None = None
 
     def snapshot(self):
         import numpy as np
@@ -36,6 +37,8 @@ class Graph:
                                   sha256=hashlib.sha256(a.tobytes()).hexdigest())
         spec = dict(id=self.id, dependencies=self.dependencies, inputs=self.inputs,
                     entries=self.entries, weights=manifest)
+        if self.constraints:
+            spec["constraints"] = self.constraints
         return canonical(spec), tensors
 
 
@@ -75,6 +78,12 @@ class Runtime:
 
     async def load(self, directory):
         return await asyncio.to_thread(self._native.load, str(directory))
+
+    def bind(self, kernel, inputs, *, entry="main", mode="bytes"):
+        """Return named Binding records. Pass their values to launch for repeated inputs."""
+        from .layout import bind
+        desc = kernel._executable.functions[entry].desc
+        return {k: bind(v, desc.input_descriptor(k), mode=mode) for k, v in inputs.items()}
 
     def launch(self, kernel, inputs, *, entry=None, state=None):
         return self._native.launch(kernel, entry, inputs, state)
