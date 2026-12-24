@@ -54,6 +54,12 @@ def save(directory, source, builder, meta, debug):
         program = ai.AIProgram(program)
     if not isinstance(program, ai.AIProgram):
         raise TypeError("builder must return an authoring.Module or AIProgram")
+    if spec.get("constraints"):
+        from .layout import constrain
+        for entry, tensors in spec["constraints"].items():
+            if entry not in spec["entries"]:
+                raise ValueError(f"unknown constrained function {entry}")
+            constrain(program, entry, tensors)
     program.save_asset(path)
     if isinstance(metadata["extra"], str):
         metadata["extra"] = json.loads(metadata["extra"])
@@ -93,7 +99,7 @@ class Executable:
 
     async def invoke(self, entry, inputs, state):
         fn = self.functions[entry]
-        bound = {k: rt.NDArray(v) if isinstance(v, np.ndarray) else v for k, v in inputs.items()}
+        bound = {k: rt.NDArray(np.require(v, requirements=["C", "A"])) if isinstance(v, np.ndarray) else v for k, v in inputs.items()}
         return await fn(bound, state=state)
 
 
