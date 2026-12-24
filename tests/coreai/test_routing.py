@@ -94,6 +94,63 @@ def test_incomplete_measurements(tmp_path):
         r.choose(device="ane")
 
 
+def test_stable_and_qualified_fallback(tmp_path, monkeypatch):
+    import asyncio
+    from deep_jit.coreai import routing
+
+    names = ["gpu/base", "ane/a", "ane/b", "cpu/base", "default/base"]
+    r = Router(tmp_path, {}, names)
+    r.fit(sum([rows_for(n, ms, 1) for n, ms in zip(names, (4, 1.01, 1, 5, 3))], []), "encode")
+    assert r.choose().candidate == "ane/a"
+    assert r.choose(device="default").candidate == "default/base"
+    assert r.choose(device="cpu").candidate == "cpu/base"
+    attempts = []
+
+    class Fake:
+        def __init__(self, device):
+            assert device == "ane"
+
+        async def compile(self, graph, options):
+            attempts.append(graph)
+            return graph, "memory"
+
+        def require(self, kernel, *entries):
+            if kernel == "a" or "missing" in entries:
+                raise RuntimeError("isolated load failure")
+
+    monkeypatch.setattr(routing, "Runtime", Fake)
+    choice, *_ = asyncio.run(r.compile(lambda s: (s, {}), device="ane", required=("main",)))
+    assert choice.candidate == "ane/b" and "fallback" in choice.reason
+    assert attempts == ["a", "b"]
+    with pytest.raises(RuntimeError, match="no loadable"):
+        asyncio.run(r.compile(lambda s: (s, {}), device="ane", required=("missing",)))
+
+
+def test_veto_does_not_change_device_or_replay(tmp_path, monkeypatch):
+    import asyncio
+    from deep_jit.coreai import routing
+
+    names = ["ane/main", "ane/extra", "cpu/base"]
+    r = Router(tmp_path, {}, names)
+    r.fit(sum([rows_for(n, ms, 1) for n, ms in zip(names, (1, 2, 3))], []), "encode")
+    attempts = []
+
+    class Fake:
+        def __init__(self, device):
+            assert device == "ane"
+
+        async def compile(self, graph, options):
+            attempts.append(graph)
+            return graph, "memory"
+
+    monkeypatch.setattr(routing, "Runtime", Fake)
+    choice, *_ = asyncio.run(r.compile(lambda s: (s, {}), device="ane", eligible={"ane/extra"}))
+    assert choice.candidate == "ane/extra" and "validation" in choice.reason
+    with pytest.raises(RuntimeError, match="no loadable"):
+        asyncio.run(r.compile(lambda s: (s, {}), device="ane", eligible={"cpu/base"}))
+    assert attempts == ["extra"]
+
+
 def energy_rows(name, ms, values):
     requests = rows_for(name, ms, 0, "request16")
     for row, mj in zip(requests, values):
@@ -114,7 +171,7 @@ def test_paired_request_energy(tmp_path):
     assert router.choose("energy", "gpu").candidate == "gpu/base"
     assert router.choose("latency").candidate == "ane/quick"
     assert router.choose("balanced").candidate == "ane/quick"
-    assert json.loads(router.key)["version"] == 2
+    assert json.loads(router.key)["version"] == 3
 
 
 def test_archived_energy_policy_is_only_used_for_replay(tmp_path):
@@ -172,3 +229,59 @@ def test_benchmark_reserves_space_on_output_cache_and_temp_volumes(monkeypatch, 
         with pytest.raises(RuntimeError, match="low disk space"):
             benchmark.check_space(work)
         available[root] = previous
+
+
+@pytest.mark.parametrize("suite,expected", [(1, "ane/slow"), (2, "ane/first")])
+def test_distinct_v2_plans_only_replayed_offline(tmp_path, suite, expected):
+    from examples.coreai.report import _OrderedRouter, _PairedRouter, audit_plans
+
+    data = (energy_rows("gpu/base", 400, [3000]*3)
+            + energy_rows("ane/first", 150, [401]*3)
+            + energy_rows("ane/slow", 100, [400]*3))
+    ctx = dict(suite=suite, length=2048)
+    key = dict(**ctx, steps=16, phase="request16")
+    args = (tmp_path / "plans", key, ["gpu/base", "ane/first", "ane/slow"])
+    archived = (_PairedRouter if suite == 1 else _OrderedRouter)(*args)
+    archived.fit(data, "request16", 16)
+    assert archived.choose("energy").candidate == expected
+    assert not Router(*args).choose("energy").calibrated
+    assert audit_plans(tmp_path, [dict(mode="calibrate", context=ctx, rows=data, failures=[])]) == 1
+
+
+def test_separate_cli_runs_use_recorded_seed_and_shape(tmp_path):
+    from examples.coreai.benchmark import check_evaluation_seed
+
+    ctx = dict(task="encoder", length=4096, invalidate_ane_cache=True)
+    with pytest.raises(RuntimeError, match="no matching"):
+        check_evaluation_seed(tmp_path, ctx, 71)
+    path = tmp_path / "calibrate-encoder-4096.json"
+    path.write_text(json.dumps(dict(context=ctx, mode="calibrate", seed=1911, complete=True)))
+    check_evaluation_seed(tmp_path, ctx, 71)
+    for seed in [1910, 1911, 1912]:
+        with pytest.raises(RuntimeError, match="session seed"):
+            check_evaluation_seed(tmp_path, ctx, seed)
+    with pytest.raises(RuntimeError, match="stale"):
+        check_evaluation_seed(tmp_path, dict(ctx, invalidate_ane_cache=False), 71)
+    with pytest.raises(RuntimeError, match="no matching"):
+        check_evaluation_seed(tmp_path, dict(ctx, length=2048), 71)
+
+
+def test_router_separates_opt_in_recovery_and_accepts_path(tmp_path, monkeypatch):
+    import asyncio
+    from deep_jit.coreai import routing
+
+    options = []
+
+    class Fake:
+        def __init__(self, **kwargs):
+            options.append(kwargs)
+
+        async def compile(self, graph, options):
+            return graph, "memory"
+
+    monkeypatch.setattr(routing, "Runtime", Fake)
+    router = Router(tmp_path, {}, ["ane/main"])
+    for kwargs in ({}, {"recovery_dir": tmp_path}, {"recovery_dir": str(tmp_path)}, {"invalidate_ane_cache": True}):
+        asyncio.run(router.compile(lambda s: (s, {}), **kwargs))
+    assert options == [dict(device="ane"), dict(device="ane", recovery_dir=str(tmp_path.resolve())),
+                       dict(device="ane", invalidate_ane_cache=True)]
