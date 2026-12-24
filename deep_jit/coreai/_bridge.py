@@ -80,13 +80,24 @@ def verify(directory, toolchain):
     return meta["graph"]
 
 
+class _ANEFunctionError(RuntimeError):
+    """Entry lookup failed after the OS successfully opened a verified model."""
+
+
 class Executable:
     def __init__(self, model, graph, device):
         self.model = model
         self.device = device
+        self.recovered = False
         self.functions = {}
         for name, states in graph["entries"].items():
-            fn = model.load_function(name)
+            try:
+                fn = model.load_function(name)
+            except RuntimeError as exc:
+                # The localized wrapper has no structured error code in coreai-core 1.0.
+                if device != "ane" or "Foundation._GenericObjCError" not in str(exc):
+                    raise
+                raise _ANEFunctionError(f"{name}: {exc}") from exc
             if set(fn.desc.state_names) != set(states):
                 raise ValueError(f"{name} state descriptor mismatch: {fn.desc.state_names} vs {states}")
             self.functions[name] = fn
@@ -95,6 +106,31 @@ class Executable:
         fn = self.functions[entry]
         bound = {k: rt.NDArray(v) if isinstance(v, np.ndarray) else v for k, v in inputs.items()}
         return await fn(bound, state=state)
+
+
+def _open(path, options, graph, device):
+    return Executable(asyncio.run(rt.AIModel.load(path, options)), graph, device)
+
+
+def _load_locked(path, options, graph, device):
+    try:
+        return _open(path, options, graph, device)
+    except _ANEFunctionError as exc:
+        # Drop the traceback (including any partially opened model) before
+        # invalidating this specialization. Never retry a stateful launch.
+        original = str(exc)
+    from _deep_jit_coreai import _invalidate_ane_specialization
+
+    status = _invalidate_ane_specialization(str(path))
+    if status:
+        raise RuntimeError(f"ANE entry failed ({original}), cache invalidation failed: {status}")
+    try:
+        result = _open(path, options, graph, device)
+    except Exception as exc:
+        raise RuntimeError(f"ANE entry failed ({original}), re-specialization failed: {exc}") from exc
+    result.recovered = True
+    print(f"Core AI recovered ANE specialization for {path} after {original}", file=sys.stderr)
+    return result
 
 
 def load(directory, device, toolchain, debug):
@@ -111,8 +147,7 @@ def load(directory, device, toolchain, debug):
     # only while opening the model. Inference requires no filesystem lock.
     with (Path(directory) / ".committed").open("rb") as marker:
         fcntl.flock(marker, fcntl.LOCK_EX)
-        model = asyncio.run(rt.AIModel.load(Path(directory) / "model.aimodel", options))
-        result = Executable(model, graph, device)
+        result = _load_locked(Path(directory) / "model.aimodel", options, graph, device)
     if debug:
         print("Core AI loaded", directory, device, time.perf_counter() - start, "s", file=sys.stderr)
     return result

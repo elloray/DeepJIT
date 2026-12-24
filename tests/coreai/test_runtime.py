@@ -130,3 +130,100 @@ def test_options_and_metadata(monkeypatch):
             await jit.load(path)
 
     asyncio.run(run())
+
+
+def test_ane_recovery_is_scoped_and_bounded(monkeypatch, tmp_path):
+    import _deep_jit_coreai as extension
+    from deep_jit.coreai import _bridge as bridge
+
+    path = tmp_path / "model.aimodel"
+    entries = {"entries": {"main": {}}}
+    events = []
+    options = object()
+
+    class Model:
+        def load_function(self, name):
+            events.append(("resolve", name))
+            raise RuntimeError("Foundation._GenericObjCError 0")
+
+    async def open_model(source, opts):
+        events.append(("open", source, opts))
+        return Model()
+
+    def invalidate(source):
+        events.append(("invalidate", source))
+        return 0
+
+    monkeypatch.setattr(extension, "_invalidate_ane_specialization", invalidate)
+    monkeypatch.setattr(bridge.rt.AIModel, "load", open_model)
+    with pytest.raises(RuntimeError, match="re-specialization failed"):
+        bridge._load_locked(path, options, entries, "ane")
+    attempt = [("open", path, options), ("resolve", "main")]
+    assert events == attempt + [("invalidate", str(path))] + attempt
+
+    for device in ("gpu", "auto"):
+        events.clear()
+        with pytest.raises(RuntimeError, match="GenericObjCError"):
+            bridge._load_locked(path, options, entries, device)
+        assert events == attempt
+
+    monkeypatch.setattr(extension, "_invalidate_ane_specialization", lambda _: 9)
+    events.clear()
+    with pytest.raises(RuntimeError, match="invalidation failed: 9"):
+        bridge._load_locked(path, options, entries, "ane")
+    assert events == attempt
+
+
+@pytest.mark.parametrize("stage", ["open", "missing", "state", "unrelated"])
+def test_other_load_errors_do_not_invalidate(monkeypatch, tmp_path, stage):
+    import _deep_jit_coreai as extension
+    from deep_jit.coreai import _bridge as bridge
+    from types import SimpleNamespace
+
+    class Model:
+        def load_function(self, name):
+            if stage == "missing":
+                raise KeyError(name)
+            if stage == "state":
+                return SimpleNamespace(desc=SimpleNamespace(state_names=["kv"]))
+            raise RuntimeError("different engine failure")
+
+    async def open_model(*args):
+        if stage == "open":
+            raise RuntimeError("Foundation._GenericObjCError 0")
+        return Model()
+
+    monkeypatch.setattr(extension, "_invalidate_ane_specialization", lambda _: pytest.fail("unexpected eviction"))
+    monkeypatch.setattr(bridge.rt.AIModel, "load", open_model)
+    with pytest.raises({"missing": KeyError, "state": ValueError}.get(stage, RuntimeError)):
+        bridge._load_locked(tmp_path, None, {"entries": {"main": {}}}, "ane")
+
+
+def test_recover_verified_entry_then_memory_hit(monkeypatch):
+    from deep_jit.coreai import _bridge as bridge
+
+    original = bridge.rt.AIModel.load_function
+    calls = []
+
+    def fail_once(model, name):
+        calls.append(name)
+        if len(calls) == 1:
+            raise RuntimeError("Foundation._GenericObjCError 0")
+        return original(model, name)
+
+    monkeypatch.setattr(bridge.rt.AIModel, "load_function", fail_once)
+
+    async def run():
+        g = graph(n=9, bias=17)
+        jit = Runtime(device="ane")
+        directory, _ = await jit.compile_without_load(g)
+        g.builder = None
+        k, origin = await jit.compile(g)
+        assert k.recovered and k.device == "ane" and origin == "disk"
+        assert await jit.compile(g) == (k, "memory")
+        x = np.arange(9, dtype=np.float32)
+        np.testing.assert_array_equal((await jit.launch(k, {"x": x}))["y"].numpy(), x + 17)
+        assert not (await jit.load(directory)).recovered
+        assert calls == ["main", "main", "main"]
+
+    asyncio.run(run())
