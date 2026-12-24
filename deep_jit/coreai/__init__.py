@@ -4,8 +4,8 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
-import threading
 import re
+import threading
 from types import MappingProxyType
 
 
@@ -23,7 +23,6 @@ class Graph:
     entries: dict
     weights: dict
     constraints: dict | None = None
-
     static_shapes: dict | None = None
 
     def snapshot(self):
@@ -41,7 +40,7 @@ class Graph:
                 raise TypeError("weights need plain scalar dtypes")
             data = a.tobytes(order="C")
             tensors.append((name, data, a.dtype, a.shape))
-            manifest[name] = dict(shape=a.shape, dtype=a.dtype.str,
+            manifest[name] = dict(shape=a.shape, dtype=a.dtype.str, scalar=a.dtype.name,
                                   sha256=hashlib.sha256(data).hexdigest())
         spec = dict(id=self.id, dependencies=self.dependencies, inputs=self.inputs,
                     entries=self.entries, weights=manifest)
