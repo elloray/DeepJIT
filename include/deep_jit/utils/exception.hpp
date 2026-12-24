@@ -1,6 +1,8 @@
 #pragma once
 
+#if !defined(__APPLE__)
 #include <elfutils/libdwfl.h>
+#endif
 
 #include <array>
 #include <cstdint>
@@ -25,6 +27,11 @@ struct DwflApi {
         std::string file_line = "??:0";
     };
 
+#if defined(__APPLE__)
+    // Mach-O images use the dladdr fallback below.
+    void refresh() const {}
+    FrameInfo find(std::uintptr_t) const { return {}; }
+#else
     void* handle = nullptr;
     decltype(&::dwfl_begin) dwfl_begin = nullptr;
     decltype(&::dwfl_linux_proc_report) dwfl_linux_proc_report = nullptr;
@@ -95,6 +102,7 @@ struct DwflApi {
         }
         return result;
     }
+#endif
 };
 
 inline bool is_python_frame(const Dl_info& info) {
