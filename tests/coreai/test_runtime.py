@@ -156,3 +156,33 @@ def test_partial_shape_family_and_descriptor():
             np.testing.assert_array_equal(out["y"].numpy(), x+x)
 
     asyncio.run(run())
+
+
+def test_recover_verified_entry_then_memory_hit(monkeypatch):
+    from deep_jit.coreai import _bridge as bridge
+
+    original = bridge.rt.AIModel.load_function
+    calls = []
+
+    def fail_once(model, name):
+        calls.append(name)
+        if len(calls) == 1:
+            raise RuntimeError("Foundation._GenericObjCError 0")
+        return original(model, name)
+
+    monkeypatch.setattr(bridge.rt.AIModel, "load_function", fail_once)
+
+    async def run():
+        g = graph(n=9, bias=17)
+        jit = Runtime(device="ane", invalidate_ane_cache=True)
+        directory, _ = await jit.compile_without_load(g)
+        g.builder = None
+        k, origin = await jit.compile(g)
+        assert k.recovered and k.device == "ane" and origin == "disk"
+        assert await jit.compile(g) == (k, "memory")
+        x = np.arange(9, dtype=np.float32)
+        np.testing.assert_array_equal((await jit.launch(k, {"x": x}))["y"].numpy(), x + 17)
+        assert not (await jit.load(directory)).recovered
+        assert calls == ["main", "main", "main"]
+
+    asyncio.run(run())
