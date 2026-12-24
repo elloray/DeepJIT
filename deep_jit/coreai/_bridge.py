@@ -96,8 +96,11 @@ class Executable:
     def __init__(self, model, graph, device):
         self.model = model
         self.device = device
+        self.recovery = None
+        self.recovered = False
         self.functions = {}
         self.errors = {}
+        recoverable = {}
         for name, states in graph["entries"].items():
             try:
                 try:
@@ -116,7 +119,13 @@ class Executable:
                 if not graph.get("static_shapes"):
                     raise
                 self.errors[name] = str(exc)
+                if isinstance(exc, FunctionLoadError) and exc.recoverable:
+                    recoverable[name] = exc.sdk_error
         if not self.functions:
+            # One bad shape must never evict a usable sibling. Only a uniform
+            # SDK lookup failure for the entire family permits recovery.
+            if recoverable and len(recoverable) == len(self.errors):
+                raise FunctionLoadError(*next(iter(recoverable.items())))
             raise RuntimeError(f"no usable entries: {self.errors}")
 
     def function(self, entry):
@@ -128,6 +137,19 @@ class Executable:
         fn = self.function(entry)
         bound = {k: rt.NDArray(np.require(v, requirements=["C", "A"])) if isinstance(v, np.ndarray) else v for k, v in inputs.items()}
         return await fn(bound, state=state)
+
+
+def _load_locked(path, options, graph, device):
+    def open_model():
+        return Executable(asyncio.run(rt.AIModel.load(path, options)), graph, device)
+
+    result, record = open_functions(device, path.parent, open_model)
+    result.recovery = record
+    result.recovered = record is not None
+    if record:
+        print(f"Core AI recovered ANE specialization via {record['method']} for {path}"
+              f" after {record['original_error']}", file=sys.stderr)
+    return result
 
 
 def load(directory, device, toolchain, debug):
@@ -147,12 +169,7 @@ def load(directory, device, toolchain, debug):
     # only while opening the model. Inference requires no filesystem lock.
     with (Path(directory) / ".committed").open("rb") as marker:
         fcntl.flock(marker, fcntl.LOCK_EX)
-        def open_model():
-            model = asyncio.run(rt.AIModel.load(Path(directory) / "model.aimodel", options))
-            return Executable(model, graph, device)
-
-        result, record = open_functions(device, directory, open_model)
-        result.recovery = record
+        result = _load_locked(Path(directory) / "model.aimodel", options, graph, device)
     if debug:
         print("Core AI loaded", directory, device, time.perf_counter() - start, "s", file=sys.stderr)
     return result

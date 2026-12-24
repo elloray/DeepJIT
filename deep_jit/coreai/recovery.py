@@ -12,7 +12,7 @@ import time
 
 @dataclass
 class _Attempt:
-    directory: Path
+    directory: Path | None
     used: bool = False
 
 
@@ -20,9 +20,11 @@ _attempt = ContextVar("coreai_load_recovery", default=None)
 
 
 @contextmanager
-def scope(directory):
+def scope(directory, *, invalidate=False):
     """Isolate retries across concurrent top-level compile and load requests."""
-    token = _attempt.set(_Attempt(directory) if directory is not None else None)
+    if invalidate and directory is not None:
+        raise ValueError("choose only one recovery policy")
+    token = _attempt.set(_Attempt(directory) if invalidate or directory is not None else None)
     try:
         yield
     finally:
@@ -32,6 +34,8 @@ def scope(directory):
 class FunctionLoadError(RuntimeError):
     def __init__(self, entry, error):
         self.entry = entry
+        self.sdk_error = str(error)
+        self.recoverable = "Foundation._GenericObjCError" in self.sdk_error
         super().__init__(f"load_function({entry}): {error}")
 
 
@@ -48,24 +52,37 @@ def _prime(asset, scratch):
             raise RuntimeError(f"prime exit {proc.returncode}: {proc.stderr[-600:]}")
 
 
+def _invalidate(asset):
+    from _deep_jit_coreai import _invalidate_ane_specialization
+
+    status = _invalidate_ane_specialization(str(Path(asset) / "model.aimodel"))
+    if status:
+        raise RuntimeError(f"cache invalidation failed: {status}")
+
+
 def open_functions(device, asset, load):
     """Only intercept SDK function errors. Model, integrity and launch errors propagate."""
     try:
         return load(), None
     except FunctionLoadError as exc:
         request = _attempt.get()
-        if (request is None or request.used or device != "ane" or
-                "Foundation._GenericObjCError" not in str(exc)):
+        if request is None or request.used or device != "ane" or not exc.recoverable:
             raise
         request.used = True
         diagnostic = dict(entry=exc.entry, original_error=str(exc))
     # Drop the failed model and traceback before trying the same verified asset.
     start = time.monotonic()
+    invalidate = request.directory is None
+    diagnostic["method"] = "invalidate" if invalidate else "prime"
     try:
-        _prime(asset, request.directory)
+        if invalidate:
+            _invalidate(asset)
+        else:
+            _prime(asset, request.directory)
         result = load()
-    except (OSError, RuntimeError, subprocess.SubprocessError) as err:
-        raise RuntimeError(f"{diagnostic['original_error']}, ANE reopen failed: {err}") from err
+    except Exception as err:
+        action = "re-specialization" if invalidate else "ANE reopen"
+        raise RuntimeError(f"{diagnostic['original_error']}, {action} failed: {err}") from err
     diagnostic["recovery_ms"] = 1000*(time.monotonic()-start)
     return result, diagnostic
 

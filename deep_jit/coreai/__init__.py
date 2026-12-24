@@ -97,7 +97,13 @@ def specialized_entries(entries, inputs, configs):
 
 class Runtime:
     """One C++ Runtime and memory cache per device preference, shared graph storage."""
-    def __init__(self, *, prefix="COREAI", extra_signature="", device=None, recovery_dir=None):
+    def __init__(self, *, prefix="COREAI", extra_signature="", device=None,
+                 recovery_dir=None, invalidate_ane_cache=False):
+        if not isinstance(invalidate_ane_cache, bool):
+            raise TypeError("invalidate_ane_cache must be a bool")
+        if invalidate_ane_cache and recovery_dir is not None:
+            raise ValueError("choose either recovery_dir or invalidate_ane_cache")
+        self._invalidate_ane_cache = invalidate_ane_cache
         import _deep_jit_coreai
         if device not in (None, "auto", "default", "cpu", "ane", "gpu"):
             raise ValueError("invalid device")
@@ -118,7 +124,7 @@ class Runtime:
             return builder(spec, weights, flags)
 
         from .recovery import scope
-        with self._lock, scope(self._recovery_dir):
+        with self._lock, scope(self._recovery_dir, invalidate=self._invalidate_ane_cache):
             result, hit = self._native.compile(source, build,
                                                None if options is None else canonical(options),
                                                load, canonical(extra_meta))
@@ -133,7 +139,7 @@ class Runtime:
 
     async def load(self, directory):
         from .recovery import scope
-        with scope(self._recovery_dir):
+        with scope(self._recovery_dir, invalidate=self._invalidate_ane_cache):
             return await asyncio.to_thread(self._native.load, str(directory))
 
     def load_recovery(self, kernel):
