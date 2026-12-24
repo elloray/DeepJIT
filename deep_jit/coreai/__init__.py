@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 import threading
+import re
+from types import MappingProxyType
 
 
 def canonical(obj):
@@ -22,24 +24,73 @@ class Graph:
     weights: dict
     constraints: dict | None = None
 
+    static_shapes: dict | None = None
+
     def snapshot(self):
+        return self.freeze().snapshot()
+
+    def freeze(self):
+        """Freeze content once. Builders must still declare versions for external code."""
         import numpy as np
         if not self.id or not self.entries or not self.dependencies:
             raise ValueError("provide stable graph ID, entry schemas and builder dependencies")
-        tensors, manifest = {}, {}
+        tensors, manifest = [], {}
         for name, value in self.weights.items():
-            a = np.array(value, copy=True, order="C")
-            if a.dtype.hasobject:
-                raise TypeError("object weights cannot be hashed")
-            a.flags.writeable = False
-            tensors[name] = a
+            a = np.asarray(value)
+            if a.dtype.hasobject or a.dtype.fields is not None:
+                raise TypeError("weights need plain scalar dtypes")
+            data = a.tobytes(order="C")
+            tensors.append((name, data, a.dtype, a.shape))
             manifest[name] = dict(shape=a.shape, dtype=a.dtype.str,
-                                  sha256=hashlib.sha256(a.tobytes()).hexdigest())
+                                  sha256=hashlib.sha256(data).hexdigest())
         spec = dict(id=self.id, dependencies=self.dependencies, inputs=self.inputs,
                     entries=self.entries, weights=manifest)
         if self.constraints:
             spec["constraints"] = self.constraints
-        return canonical(spec), tensors
+        if self.static_shapes:
+            spec["static_shapes"] = self.static_shapes
+            spec["entries"] = specialized_entries(self.entries, self.inputs, self.static_shapes)
+        return FrozenGraph(canonical(spec), self.builder, tuple(tensors))
+
+
+@dataclass(frozen=True, repr=False)
+class FrozenGraph:
+    """Immutable bytes and canonical signature, cheap fresh views on each compile."""
+    source: str
+    builder: object
+    _tensors: tuple
+
+    def snapshot(self):
+        import numpy as np
+        return self.source, MappingProxyType({
+            k: np.frombuffer(data, dtype=dtype).reshape(shape)
+            for k, data, dtype, shape in self._tensors
+        })
+
+
+def specialized_entries(entries, inputs, configs):
+    result = dict(entries)
+    schemas = {}
+    for entry, shapes in configs.items():
+        if entry not in entries or not shapes:
+            raise ValueError(f"unknown or empty specialization {entry}")
+        schemas[entry] = result.pop(entry)
+    for entry, shapes in configs.items():
+        names = set(next(iter(shapes.values())))
+        for tag, args in shapes.items():
+            name = f"{entry}_{tag}"
+            if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", tag) or name in entries or name in result:
+                raise ValueError(f"bad or duplicate entry {name}")
+            if not args or set(args) != names:
+                raise ValueError("supply the same inputs to every shape")
+            for key, dims in args.items():
+                expected = inputs.get(key, {}).get("shape")
+                if expected is None or len(dims) != len(expected) or any(
+                        type(d) is not int or d < 1 or e not in (-1, None, d)
+                        for d, e in zip(dims, expected)):
+                    raise ValueError(f"incompatible specialization of {key}")
+            result[name] = schemas[entry]
+    return result
 
 
 class Runtime:
@@ -79,10 +130,18 @@ class Runtime:
     async def load(self, directory):
         return await asyncio.to_thread(self._native.load, str(directory))
 
+    def require(self, kernel, *entries):
+        """Check the whole operation before allocating mutable request state."""
+        for entry in entries:
+            kernel._executable.function(entry)
+
+    def entry_errors(self, kernel):
+        return dict(kernel._executable.errors)
+
     def bind(self, kernel, inputs, *, entry="main", mode="bytes"):
         """Return named Binding records. Pass their values to launch for repeated inputs."""
         from .layout import bind
-        desc = kernel._executable.functions[entry].desc
+        desc = kernel._executable.function(entry).desc
         return {k: bind(v, desc.input_descriptor(k), mode=mode) for k, v in inputs.items()}
 
     def launch(self, kernel, inputs, *, entry=None, state=None):
