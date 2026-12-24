@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from deep_jit.coreai import canonical
-from deep_jit.coreai.routing import Router, GOALS
+from deep_jit.coreai.routing import Router, GOALS, DEVICES
 from .power import exclusive, integrate, monitor, read_log
 
 
@@ -37,29 +37,63 @@ def environment():
                 idle_subtracted=False, load_avg=os.getloadavg(), timestamp=time.time())
 
 
-def candidates(task):
-    from .graphs import ENCODERS, DECODERS
-    kinds = ENCODERS if task == "encoder" else DECODERS
-    return [d + "/" + k for k in kinds for d in ("gpu", "ane") if k != "slice" or d == "gpu"]
+def candidates(task, ablate=False, long_context=False):
+    from .graphs import ENCODERS, DECODERS, CHUNKED, FIXED
+    if long_context:
+        if task == "encoder":
+            return ["gpu/original", "ane/original", "ane/heads", *["ane/" + k for k in CHUNKED]]
+        return ["gpu/full", "ane/full", "gpu/explicit", "ane/explicit", "ane/gated",
+                "ane/fixed", "ane/split_channels", "ane/split_heads"]
+    if ablate:
+        names = (["original", "heads", "fused", "dynamic", "multi", *CHUNKED]
+                 if task == "encoder" else ["full", "explicit", "gated", *FIXED])
+        return [f"{d}/{names[0]}" for d in ("gpu", "ane", "default", "cpu")] + [
+            f"ane/{name}" for name in names[1:]]
+    kinds = ([k for k in ENCODERS if k not in CHUNKED and k != "multi"]
+             if task == "encoder" else [k for k in DECODERS if k not in FIXED])
+    legacy = [d + "/" + k for k in kinds for d in ("gpu", "ane") if k != "slice" or d == "gpu"]
+    return legacy + [d + "/" + kinds[0] for d in ("default", "cpu")]
 
 
-def context(env, task, n):
+def context(env, task, n, ablate=False, long_context=False, fresh_workers=False, invalidate_ane_cache=False):
     from .graphs import graph
     spec, _ = graph(n, "original" if task == "encoder" else "full").snapshot()
     key = {k: env[k] for k in ("hardware", "memory", "toolchain", "supply", "macmon")}
     return dict(**key, task=task, length=n, model=hashlib.sha256(spec.encode()).hexdigest(),
-                suite=1)
+                suite=3, invalidate_ane_cache=invalidate_ane_cache, ablate=ablate,
+                long_context=long_context, fresh_workers=fresh_workers, revisions=revisions())
+
+
+def revisions():
+    from deep_jit.coreai import attention, layout, reuse
+    paths = [Path(m.__file__) for m in (attention, layout, reuse)]
+    paths += [Path(__file__).with_name(k + ".py") for k in
+              ("benchmark", "graphs", "session", "validate", "measure", "reference", "state_compat")]
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 
 
 def routes(out, ctx, pool):
     phases = {"encode": 0} if ctx["task"] == "encoder" else {"request1": 1, "request16": 16}
+    if ctx.get("ablate"):
+        phases.pop("request1", None)
     return {p: Router(out / "plans", dict(**ctx, phase=p, steps=s), pool) for p, s in phases.items()}
 
 
-def child(job, timeout):
+def home_env(home):
+    # Set before the worker imports the SDK. No process-wide environment mutation.
+    home = Path(home).resolve()
+    (home / "Library/Caches").mkdir(parents=True, exist_ok=True)
+    return dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home),
+                XDG_CACHE_HOME=str(home / ".cache"))
+
+
+def child(job, timeout, *, fresh_root=None):
     cmd = [sys.executable, "-X", "faulthandler", "-m", "examples.coreai.measure", canonical(job)]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        with (tempfile.TemporaryDirectory(dir=fresh_root, prefix="worker-")
+              if fresh_root is not None else nullcontext()) as home:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                               env=home_env(home) if home else None)
     except subprocess.TimeoutExpired as e:
         return None, dict(reason=f"timeout after {timeout}s", exit_code=None,
                           stderr=(e.stderr or b"").decode(errors="replace")[-3000:])
@@ -93,23 +127,38 @@ def check_space(out):
             raise RuntimeError(f"low disk space at {parent}: {free} bytes free, {reserve} required")
 
 
+def check_evaluation_seed(out, ctx, seed):
+    # Separate CLI runs may specify different --calibration-seed values.
+    path = out / f"calibrate-{ctx['task']}-{ctx['length']}.json"
+    if not path.exists():
+        raise RuntimeError("no matching calibration, run calibrate")
+    saved = json.loads(path.read_text())
+    if not saved["complete"] or saved["mode"] != "calibrate" or saved["context"] != ctx:
+        raise RuntimeError("calibration incomplete or stale, use matching results")
+    if abs(saved["seed"] - seed) < 2:
+        raise RuntimeError("evaluation reused a calibration session seed")
+
+
 def group(args, task, n, mode):
     out = args.out
     name = f"{mode}-{task}-{n}"
     env = environment()
-    pool = candidates(task)
-    ctx = context(env, task, n)
+    pool = candidates(task, args.ablate, args.long_context)
+    ctx = context(env, task, n, args.ablate, args.long_context, args.fresh_workers, args.invalidate_ane_cache)
     routers = routes(out, ctx, pool)
     selection = []
     phases = ["encode"] if task == "encoder" else ["prefill", "decode", "chain16", "request1", "request16"]
+    if args.ablate and task == "decoder":
+        phases = ["prefill", "decode", "request16"]
     targets = {c: phases for c in pool}
     if mode == "evaluate":
+        check_evaluation_seed(out, ctx, args.evaluation_seed)
         targets = {}
         for phase, router in routers.items():
             if not router.path.exists():
                 raise RuntimeError(f"no current calibration for {task} {n}, run calibrate")
             for goal in GOALS:
-                for device in ("auto", "gpu", "ane"):
+                for device in DEVICES:
                     try:
                         choice = router.choose(goal, device)
                     except RuntimeError as err:
@@ -122,7 +171,7 @@ def group(args, task, n, mode):
         # Also compare against fixed baselines, or every qualified alternative.
         for phase, router in routers.items():
             failed = json.loads(router.path.read_text())["failed"]
-            for c in (pool if args.evaluate_all else pool[:2]):
+            for c in (pool if args.ablate or args.evaluate_all else pool[:2]):
                 if c in failed:
                     continue
                 requested = targets.setdefault(c, [])
@@ -143,9 +192,10 @@ def group(args, task, n, mode):
                     continue
                 check_space(out)
                 job = dict(mode=mode, length=n, seed=seed, candidate=candidate,
-                           phases=targets[candidate], errors=errors.get(candidate))
+                           phases=targets[candidate], errors=errors.get(candidate), ablate=args.ablate,
+                           long_context=args.long_context, invalidate_ane_cache=args.invalidate_ane_cache)
                 print(name, i, candidate, flush=True)
-                result, failure = child(job, args.timeout)
+                result, failure = child(job, args.timeout, fresh_root=out if args.fresh_workers else None)
                 if failure:
                     failures.append(dict(candidate=candidate, round=i, **failure))
                     print(failure["reason"], failure["exit_code"], flush=True)
@@ -174,13 +224,22 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("build/coreai/results"))
     parser.add_argument("--encoder", nargs="*", type=int, default=ENCODER)
     parser.add_argument("--decoder", nargs="*", type=int, default=DECODER)
+    parser.add_argument("--ablate", action="store_true", help="compare individual optimizations, replay every qualified candidate")
+    parser.add_argument("--long-context", action="store_true",
+                        help="matched full/KV and query-block ablations, up to 384 head/chunk groups")
+    parser.add_argument("--fresh-workers", action="store_true",
+                        help="use a disposable SDK home per process, sharing committed DeepJIT assets")
+    parser.add_argument("--invalidate-ane-cache", action="store_true",
+                        help="allow one targeted ANE re-specialization on a matching function-load error")
     parser.add_argument("--timeout", type=int, default=150)
     parser.add_argument("--calibration-seed", type=int, default=71)
     parser.add_argument("--evaluation-seed", type=int, default=907)
     parser.add_argument("--evaluate-all", action="store_true",
                         help="independently time all qualified full requests, including unselected peers")
     args = parser.parse_args()
-    if abs(args.calibration_seed - args.evaluation_seed) < 2:
+    if args.long_context:
+        args.ablate = True
+    if args.mode == "all" and abs(args.calibration_seed - args.evaluation_seed) < 2:
         parser.error("keep both evaluation sessions independent of the calibration seeds")
     args.out.mkdir(parents=True, exist_ok=True)
     for task, lengths in [("encoder", args.encoder), ("decoder", args.decoder)]:

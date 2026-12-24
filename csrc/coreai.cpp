@@ -14,6 +14,7 @@ PYBIND11_MODULE(_deep_jit_coreai, m) {
 
     py::class_<Kernel, std::shared_ptr<Kernel>>(m, "Kernel")
         .def_property_readonly("path", [](Kernel& k) { return k.path.string(); })
+        .def_property_readonly("_executable", [](Kernel& k) { return *k.executable; })
         .def_property_readonly("recovered", [](Kernel& k) { return k.executable->attr("recovered"); })
         .def_property_readonly("device", [](Kernel& k) { return k.executable->attr("device"); });
 

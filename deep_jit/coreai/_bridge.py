@@ -12,13 +12,14 @@ import sys
 import time
 
 from coreai import authoring as ai, runtime as rt
+from .recovery import FunctionLoadError, open_functions
 import numpy as np
 
 
 @cache
 def compiler_info():
     return json.dumps(dict(
-        bridge=2, coreai=version("coreai-core"), numpy=np.__version__,
+        bridge=3, coreai=version("coreai-core"), numpy=np.__version__,
         runtime=rt.ComputeUnitKind.__module__, system=platform.mac_ver()[0],
         build=platform.version(), arch=platform.machine(),
         sdk=subprocess.check_output(["xcrun", "--show-sdk-version"], text=True).strip(),
@@ -54,6 +55,17 @@ def save(directory, source, builder, meta, debug):
         program = ai.AIProgram(program)
     if not isinstance(program, ai.AIProgram):
         raise TypeError("builder must return an authoring.Module or AIProgram")
+    for entry, shapes in spec.get("static_shapes", {}).items():
+        program.set_static_shape_config(entry, {
+            tag: {name: tuple(dims) for name, dims in cfg.items()}
+            for tag, cfg in shapes.items()
+        })
+    if spec.get("constraints"):
+        from .layout import constrain
+        for entry, tensors in spec["constraints"].items():
+            if entry not in spec["entries"]:
+                raise ValueError(f"unknown constrained function {entry}")
+            constrain(program, entry, tensors)
     program.save_asset(path)
     if isinstance(metadata["extra"], str):
         metadata["extra"] = json.loads(metadata["extra"])
@@ -80,56 +92,63 @@ def verify(directory, toolchain):
     return meta["graph"]
 
 
-class _ANEFunctionError(RuntimeError):
-    """Entry lookup failed after the OS successfully opened a verified model."""
-
-
 class Executable:
     def __init__(self, model, graph, device):
         self.model = model
         self.device = device
+        self.recovery = None
         self.recovered = False
         self.functions = {}
+        self.errors = {}
+        recoverable = {}
         for name, states in graph["entries"].items():
             try:
-                fn = model.load_function(name)
-            except RuntimeError as exc:
-                # The localized wrapper has no structured error code in coreai-core 1.0.
-                if device != "ane" or "Foundation._GenericObjCError" not in str(exc):
+                try:
+                    fn = model.load_function(name)
+                except RuntimeError as err:
+                    raise FunctionLoadError(name, err) from err
+                if set(fn.desc.state_names) != set(states):
+                    raise ValueError(f"{name} state descriptor mismatch: {fn.desc.state_names} vs {states}")
+                for key, schema in states.items():
+                    desc = fn.desc.state_descriptor(key)
+                    if [desc.dtype, *desc.shape] != schema:
+                        raise ValueError(f"{name}/{key} state type mismatch")
+                self.functions[name] = fn
+            except (RuntimeError, ValueError, KeyError) as exc:
+                # A partially successful shape family can still serve its other lengths.
+                if not graph.get("static_shapes"):
                     raise
-                raise _ANEFunctionError(f"{name}: {exc}") from exc
-            if set(fn.desc.state_names) != set(states):
-                raise ValueError(f"{name} state descriptor mismatch: {fn.desc.state_names} vs {states}")
-            self.functions[name] = fn
+                self.errors[name] = str(exc)
+                if isinstance(exc, FunctionLoadError) and exc.recoverable:
+                    recoverable[name] = exc.sdk_error
+        if not self.functions:
+            # One bad shape must never evict a usable sibling. Only a uniform
+            # SDK lookup failure for the entire family permits recovery.
+            if recoverable and len(recoverable) == len(self.errors):
+                raise FunctionLoadError(*next(iter(recoverable.items())))
+            raise RuntimeError(f"no usable entries: {self.errors}")
+
+    def function(self, entry):
+        if entry in self.errors:
+            raise RuntimeError(f"failed to load {entry}: {self.errors[entry]}")
+        return self.functions[entry]
 
     async def invoke(self, entry, inputs, state):
-        fn = self.functions[entry]
-        bound = {k: rt.NDArray(v) if isinstance(v, np.ndarray) else v for k, v in inputs.items()}
+        fn = self.function(entry)
+        bound = {k: rt.NDArray(np.require(v, requirements=["C", "A"])) if isinstance(v, np.ndarray) else v for k, v in inputs.items()}
         return await fn(bound, state=state)
 
 
-def _open(path, options, graph, device):
-    return Executable(asyncio.run(rt.AIModel.load(path, options)), graph, device)
-
-
 def _load_locked(path, options, graph, device):
-    try:
-        return _open(path, options, graph, device)
-    except _ANEFunctionError as exc:
-        # Drop the traceback (including any partially opened model) before
-        # invalidating this specialization. Never retry a stateful launch.
-        original = str(exc)
-    from _deep_jit_coreai import _invalidate_ane_specialization
+    def open_model():
+        return Executable(asyncio.run(rt.AIModel.load(path, options)), graph, device)
 
-    status = _invalidate_ane_specialization(str(path))
-    if status:
-        raise RuntimeError(f"ANE entry failed ({original}), cache invalidation failed: {status}")
-    try:
-        result = _open(path, options, graph, device)
-    except Exception as exc:
-        raise RuntimeError(f"ANE entry failed ({original}), re-specialization failed: {exc}") from exc
-    result.recovered = True
-    print(f"Core AI recovered ANE specialization for {path} after {original}", file=sys.stderr)
+    result, record = open_functions(device, path.parent, open_model)
+    result.recovery = record
+    result.recovered = record is not None
+    if record:
+        print(f"Core AI recovered ANE specialization via {record['method']} for {path}"
+              f" after {record['original_error']}", file=sys.stderr)
     return result
 
 
@@ -137,11 +156,14 @@ def load(directory, device, toolchain, debug):
     graph = verify(directory, toolchain)
     start = time.perf_counter()
     options = None
-    if device != "auto":
+    if device not in ("auto", "default"):
         if not rt.SpecializationOptions.is_supported():
             raise RuntimeError("device preferences require USE_OS_COREAI=1 before importing coreai")
-        kind = {"gpu": rt.ComputeUnitKind.gpu, "ane": rt.ComputeUnitKind.neural_engine}[device]()
-        options = rt.SpecializationOptions.from_preferred_compute_unit_kind(kind)
+        if device == "cpu":
+            options = rt.SpecializationOptions.cpu_only()
+        else:
+            kind = {"gpu": rt.ComputeUnitKind.gpu, "ane": rt.ComputeUnitKind.neural_engine}[device]()
+            options = rt.SpecializationOptions.from_preferred_compute_unit_kind(kind)
     # macOS 27.0 can race when two callers concurrently publish the same
     # specialization in Apple's cache. Lock the shared, immutable marker
     # only while opening the model. Inference requires no filesystem lock.

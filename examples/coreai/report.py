@@ -14,6 +14,29 @@ from deep_jit.coreai.routing import Router, cost
 class _OriginalRouter(Router):
     """Read-only replay of archived reports. Production always selects the current version."""
     VERSION = 1
+    STABLE_ORDER = False
+    PAIRED_ENERGY = False
+
+
+class _PairedRouter(_OriginalRouter):
+    VERSION = 2
+    PAIRED_ENERGY = True
+
+
+class _OrderedRouter(_OriginalRouter):
+    VERSION = 2
+    STABLE_ORDER = True
+
+
+def _archived_policy(key):
+    # The original suite and the ablation suite independently shipped v2.
+    if key["version"] == 2:
+        return _OrderedRouter if key["context"].get("suite") == 2 else _PairedRouter
+    if key["version"] == 1:
+        return _OriginalRouter
+    if key["version"] == Router.VERSION:
+        return Router
+    raise ValueError(f"unknown plan version {key['version']}")
 
 
 def summary(data, path):
@@ -45,6 +68,10 @@ def summary(data, path):
             values = [cost(r["ms"], r["mj"], "balanced") if key == "edp" else r[key] for r in rows]
             for suffix, fn in (("", median), ("_low", min), ("_high", max)):
                 result[key + suffix] = None if None in values else fn(values)
+        for field in ("setup_ms", "asset_ms", "load_ms", "binding_ms", "first_ms", "first_prefill_ms",
+                      "first_decode_ms", "process_peak_rss_bytes", "asset_bytes"):
+            vals = [row.get(field) for row in rows]
+            result[field] = None if None in vals else median(vals)
         result["per_second"] = tokens * 1000 / result["ms"]
         result["mj_per_unit"] = result["mj"] / tokens if result["mj"] else None
         yield result
@@ -63,7 +90,7 @@ def audit_plans(out, runs):
             if "calibrate" not in pair:
                 continue
             calibration = pair["calibrate"]
-            policy = _OriginalRouter if key["version"] == 1 else Router
+            policy = _archived_policy(key)
             probe = policy(tmp, key["context"], key["candidates"])
             probe.fit(calibration["rows"], phase, steps,
                       {f["candidate"] for f in calibration["failures"]})

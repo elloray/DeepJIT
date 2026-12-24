@@ -132,71 +132,30 @@ def test_options_and_metadata(monkeypatch):
     asyncio.run(run())
 
 
-def test_ane_recovery_is_scoped_and_bounded(monkeypatch, tmp_path):
-    import _deep_jit_coreai as extension
-    from deep_jit.coreai import _bridge as bridge
+def test_partial_shape_family_and_descriptor():
+    from examples.coreai.probes import graph as probe_graph
 
-    path = tmp_path / "model.aimodel"
-    entries = {"entries": {"main": {}}}
-    events = []
-    options = object()
+    async def run():
+        j = Runtime(device="gpu")
+        shape = lambda n: (1, 32, 1, n)
+        g = probe_graph("twice", shape(-1), static_shapes={
+            "main": {f"s{n}": {"x": shape(n)} for n in (31, 33)}})
+        # Fault injection at the SDK boundary. The asset lacks this declared entry.
+        g.entries["absent"] = {}
+        k, _ = await j.compile(g.freeze())
+        assert set(j.entry_errors(k)) == {"absent"}
+        with pytest.raises(RuntimeError, match="absent"):
+            j.require(k, "main_s31", "absent")
+        j.require(k, "main_s31", "main_s33")
+        for n in (31, 33):
+            name = f"main_s{n}"
+            x = np.arange(64*n, dtype=np.int16).reshape(shape(2*n)).astype(np.float16)[..., ::-2]
+            b = j.bind(k, {"x": x}, mode="descriptor", entry=name)["x"]
+            assert b.packed
+            out = await j.launch(k, {"x": b.value}, entry=name)
+            np.testing.assert_array_equal(out["y"].numpy(), x+x)
 
-    class Model:
-        def load_function(self, name):
-            events.append(("resolve", name))
-            raise RuntimeError("Foundation._GenericObjCError 0")
-
-    async def open_model(source, opts):
-        events.append(("open", source, opts))
-        return Model()
-
-    def invalidate(source):
-        events.append(("invalidate", source))
-        return 0
-
-    monkeypatch.setattr(extension, "_invalidate_ane_specialization", invalidate)
-    monkeypatch.setattr(bridge.rt.AIModel, "load", open_model)
-    with pytest.raises(RuntimeError, match="re-specialization failed"):
-        bridge._load_locked(path, options, entries, "ane")
-    attempt = [("open", path, options), ("resolve", "main")]
-    assert events == attempt + [("invalidate", str(path))] + attempt
-
-    for device in ("gpu", "auto"):
-        events.clear()
-        with pytest.raises(RuntimeError, match="GenericObjCError"):
-            bridge._load_locked(path, options, entries, device)
-        assert events == attempt
-
-    monkeypatch.setattr(extension, "_invalidate_ane_specialization", lambda _: 9)
-    events.clear()
-    with pytest.raises(RuntimeError, match="invalidation failed: 9"):
-        bridge._load_locked(path, options, entries, "ane")
-    assert events == attempt
-
-
-@pytest.mark.parametrize("stage", ["open", "missing", "state", "unrelated"])
-def test_other_load_errors_do_not_invalidate(monkeypatch, tmp_path, stage):
-    import _deep_jit_coreai as extension
-    from deep_jit.coreai import _bridge as bridge
-    from types import SimpleNamespace
-
-    class Model:
-        def load_function(self, name):
-            if stage == "missing":
-                raise KeyError(name)
-            if stage == "state":
-                return SimpleNamespace(desc=SimpleNamespace(state_names=["kv"]))
-            raise RuntimeError("different engine failure")
-
-    async def open_model(*args):
-        if stage == "open":
-            raise RuntimeError("Foundation._GenericObjCError 0")
-        return Model()
-
-    monkeypatch.setattr(extension, "_invalidate_ane_specialization", lambda _: pytest.fail("unexpected eviction"))
-    monkeypatch.setattr(bridge.rt.AIModel, "load", open_model)
-    with pytest.raises({"missing": KeyError, "state": ValueError}.get(stage, RuntimeError)):
-        bridge._load_locked(tmp_path, None, {"entries": {"main": {}}}, "ane")
+    asyncio.run(run())
 
 
 def test_recover_verified_entry_then_memory_hit(monkeypatch):
@@ -215,7 +174,7 @@ def test_recover_verified_entry_then_memory_hit(monkeypatch):
 
     async def run():
         g = graph(n=9, bias=17)
-        jit = Runtime(device="ane")
+        jit = Runtime(device="ane", invalidate_ane_cache=True)
         directory, _ = await jit.compile_without_load(g)
         g.builder = None
         k, origin = await jit.compile(g)

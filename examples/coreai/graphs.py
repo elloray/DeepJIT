@@ -6,12 +6,18 @@ from typing import Annotated
 from coreai import authoring as ai
 import numpy as np
 
-from deep_jit.coreai import Graph
+from deep_jit.coreai import Graph, attention, reuse
 from . import reference, state_compat
 
 
 ENCODERS = ("original", "heads", "fused", "dynamic")
+CHUNKED = {f"{prefix}{size}": (size, separate)
+           for prefix, separate in (("q", False), ("hq", True)) for size in (128, 256, 512)}
+ENCODERS += (*CHUNKED, "multi")
 DECODERS = ("full", "explicit", "gated", "slice")
+FIXED = ("fixed", "fixed_native", "split_channels", "split_heads")
+EXPLICIT = ("explicit", "fixed", "split_channels", "split_heads")
+DECODERS += FIXED
 F16 = np.float16
 
 
@@ -87,6 +93,11 @@ def build(spec, w, flags):
             @ai.graph
             def main(x: tensor(shape(n))) -> tensor(shape(n), "y"):
                 q, k, v = project(x, w, kind == "fused")
+                if kind in CHUNKED:
+                    size, separate = CHUNKED[kind]
+                    plan = attention.AttentionPlan(1, 12, 64, n, n, size, separate,
+                                                   max_products=flags.get("max_products", 128))
+                    return finish(x, plan.build(q, k, v), w)
                 return finish(x, attend(q, k, v, n, kind in ("heads", "fused")), w)
         elif kind == "full":
             @ai.graph
@@ -96,6 +107,8 @@ def build(spec, w, flags):
             @ai.graph
             def decode(x: tensor(shape(n + 16))) -> tensor(shape(n + 16), "y"):
                 return causal(x, w, n + 16)[0]
+        elif kind in ("split_channels", "split_heads"):
+            split_decoder(n, w, kind)
         else:
             cached_decoder(n, w, kind)
     return module
@@ -106,7 +119,7 @@ def cached_decoder(n, w, kind):
     kv_shape = (1, 1536, 1, cap)
     result = tensor(kv_shape, "next_kv")
     state = tensor(kv_shape)
-    mask_type = tensor((1, cap + 1, 1))
+    mask_type = tensor((1, cap if kind in FIXED else cap + 1, 1))
     output = tensor(shape(1), "y")
 
     @ai.graph
@@ -135,24 +148,78 @@ def cached_decoder(n, w, kind):
         @ai.graph
         def decode(x: tensor(shape(1)), kv: state, mask: mask_type,
                    slot: tensor((1, 1, 1, cap))) -> tuple[output, result]:
+            if kind in FIXED:
+                q, k, v = project(x, w)
+                new = reuse.replace_slot(kv, ai.concat(1, [k, v]), slot)
+                k, v = ai.split(new, np.uint32([768, 768]), 1)
+                return finish(x, attend(q, k, v, 1, mask=mask), w), new
             y, update = step(x, kv, mask)
             old = ai.broadcasting_mul(kv, ai.broadcasting_sub(F16(1), slot))
             return y, ai.add(old, ai.broadcasting_mul(update, slot))
 
-    if kind != "explicit":
+    if kind not in EXPLICIT:
         state_compat.bind(prefill, 1, "next_kv")
         state_compat.bind(decode, 1, "next_kv")
+
+
+def split_dims(n, kind):
+    return (12, 64, capacity(n)) if kind == "split_heads" else shape(capacity(n))
+
+
+def split_decoder(n, w, kind):
+    cap = capacity(n)
+    dims = split_dims(n, kind)
+    state = tensor(dims)
+    ko, vo = tensor(dims, "next_k"), tensor(dims, "next_v")
+
+    def initialize(old, a):
+        tail = ai.slice_(ai.reshape(old, list(shape(cap))), [0, 0, 0, n],
+                         list(shape(cap)), [1]*4)
+        return ai.reshape(ai.concat(3, [a, tail]), list(dims))
+
+    @ai.graph
+    def prefill(x: tensor(shape(n)), k: state, v: state) -> tuple[tensor(shape(n), "y"), ko, vo]:
+        y, pk, pv = causal(x, w, n)
+        return y, initialize(k, pk), initialize(v, pv)
+
+    @ai.graph
+    def decode(x: tensor(shape(1)), k: state, v: state, mask: tensor((1, cap, 1)),
+               slot: tensor((1, 1, 1, cap))) -> tuple[tensor(shape(1), "y"), ko, vo]:
+        q, pk, pv = project(x, w)
+        nk, nv = [reuse.replace_slot(ai.reshape(old, list(shape(cap))), val, slot)
+                  for old, val in ((k, pk), (v, pv))]
+        y = finish(x, attend(q, nk, nv, 1, mask=mask), w)
+        return y, ai.reshape(nk, list(dims)), ai.reshape(nv, list(dims))
 
 
 def graph(n, kind):
     if kind not in ENCODERS + DECODERS or n <= 0:
         raise ValueError("invalid graph")
-    if kind == "dynamic":
+    configs = None
+    if kind == "multi":
+        configs = {"main": {f"s{i}": {"x": shape(i)} for i in (n, n+1)}}
+    if kind in ("dynamic", "multi"):
         n = -1
-    state = {} if kind in ("full", "explicit") else {"kv": ["float16", 1, 1536, 1, capacity(n)]}
+    state = {} if kind in ("full", *EXPLICIT) else {"kv": ["float16", 1, 1536, 1, capacity(n)]}
     entries = {"main": {}} if kind in ENCODERS else {"prefill": state, "decode": state}
     deps = {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
             for f in (Path(__file__), Path(state_compat.__file__))}
+    if kind in FIXED:
+        deps["reuse"] = hashlib.sha256(Path(reuse.__file__).read_bytes()).hexdigest()
+    if kind in CHUNKED:
+        deps["attention"] = hashlib.sha256(Path(attention.__file__).read_bytes()).hexdigest()
     return Graph("pre-norm-v1", build, deps,
                  {"x": dict(shape=shape(n), layout="BCHW", dtype="float16")},
-                 entries, reference.weights())
+                 entries, reference.weights(), static_shapes=configs)
+
+
+def entry_name(n, kind):
+    return f"main_s{n}" if kind == "multi" else "main"
+
+
+def options(kind, long_context=False):
+    flags = {"variant": kind}
+    if long_context and kind in CHUNKED:
+        # Explicit stress test. The generic builder retains its lower default.
+        flags["max_products"] = 384
+    return flags
