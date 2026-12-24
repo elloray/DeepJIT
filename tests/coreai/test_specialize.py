@@ -23,7 +23,7 @@ def test_frozen():
         w["w"] = np.ones(3)
     g.weights["w"][:] = 0
     g.dependencies["rev"] += 1
-    w["w"].shape = (6,)
+    assert w["w"].reshape(6).shape == (6,)
     src, again = frozen.snapshot()
     assert src == source and src != g.snapshot()[0]
     assert np.shares_memory(again["w"], w["w"])
