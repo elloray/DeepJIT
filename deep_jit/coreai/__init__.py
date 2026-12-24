@@ -40,8 +40,11 @@ class Graph:
                 raise TypeError("weights need plain scalar dtypes")
             data = a.tobytes(order="C")
             tensors.append((name, data, a.dtype, a.shape))
-            manifest[name] = dict(shape=a.shape, dtype=a.dtype.str, scalar=a.dtype.name,
+            manifest[name] = dict(shape=a.shape, dtype=a.dtype.str,
                                   sha256=hashlib.sha256(data).hexdigest())
+            if a.dtype.kind == "V":
+                # Several ml_dtypes scalar formats share a void storage code.
+                manifest[name]["scalar"] = a.dtype.name
         spec = dict(id=self.id, dependencies=self.dependencies, inputs=self.inputs,
                     entries=self.entries, weights=manifest)
         if self.constraints:

@@ -48,3 +48,10 @@ def test_entry_isolation():
     assert e.function("main_a")
     with pytest.raises(RuntimeError, match="unavailable"):
         e.function("main_b")
+
+
+def test_scalar_type_identity():
+    ml = pytest.importorskip("ml_dtypes")
+    def source(dtype):
+        return replace(example(), weights={"w": np.zeros(2, dtype)}).snapshot()[0]
+    assert source(ml.int4) != source(ml.uint4)
