@@ -97,7 +97,7 @@ class Runtime:
     """One C++ Runtime and memory cache per device preference, shared graph storage."""
     def __init__(self, *, prefix="COREAI", extra_signature="", device=None):
         import _deep_jit_coreai
-        if device not in (None, "auto", "ane", "gpu"):
+        if device not in (None, "auto", "default", "cpu", "ane", "gpu"):
             raise ValueError("invalid device")
         self._native = _deep_jit_coreai.Runtime(str(Path(__file__).resolve().parent),
                                                prefix, extra_signature, device or "")

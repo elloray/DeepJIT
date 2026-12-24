@@ -130,11 +130,14 @@ def load(directory, device, toolchain, debug):
     graph = verify(directory, toolchain)
     start = time.perf_counter()
     options = None
-    if device != "auto":
+    if device not in ("auto", "default"):
         if not rt.SpecializationOptions.is_supported():
             raise RuntimeError("device preferences require USE_OS_COREAI=1 before importing coreai")
-        kind = {"gpu": rt.ComputeUnitKind.gpu, "ane": rt.ComputeUnitKind.neural_engine}[device]()
-        options = rt.SpecializationOptions.from_preferred_compute_unit_kind(kind)
+        if device == "cpu":
+            options = rt.SpecializationOptions.cpu_only()
+        else:
+            kind = {"gpu": rt.ComputeUnitKind.gpu, "ane": rt.ComputeUnitKind.neural_engine}[device]()
+            options = rt.SpecializationOptions.from_preferred_compute_unit_kind(kind)
     # macOS 27.0 can race when two callers concurrently publish the same
     # specialization in Apple's cache. Lock the shared, immutable marker
     # only while opening the model. Inference requires no filesystem lock.
