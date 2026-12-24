@@ -135,7 +135,10 @@ class Runtime:
     def require(self, kernel, *entries):
         """Check the whole operation before allocating mutable request state."""
         for entry in entries:
-            kernel._executable.function(entry)
+            try:
+                kernel._executable.function(entry)
+            except KeyError as exc:
+                raise RuntimeError(f"missing required entry {entry}") from exc
 
     def entry_errors(self, kernel):
         return dict(kernel._executable.errors)
