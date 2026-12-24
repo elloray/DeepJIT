@@ -39,7 +39,7 @@ Use the existing model environment with PyTorch, Transformers, Tokenizers and Sa
 ```sh
 export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-python -B -m unittest discover -s tests/adaptive -v
+python -B -m unittest discover -s apple/tests/adaptive -v
 python -B -m examples.adaptive.validate --output build/boundaries.json
 python -B -m deep_jit.adaptive inspect "$SHARED_MODELS" "$HOME/.cache/huggingface/hub"
 python -B -m deep_jit.adaptive generate "$LOCAL_HF_QWEN2" '解释一下量子力学' \
@@ -51,9 +51,9 @@ python -B -m deep_jit.adaptive benchmark "$LOCAL_HF_QWEN2" '解释一下量子�
 `LOCAL_HF_QWEN2` must be a complete local dense Qwen2ForCausalLM directory with tokenizer.json and unquantized Safetensors. No remote code. Prompt strings are passed literally through the checkpoint tokenizer. Add the model's required chat template before calling for a chat benchmark. Loading a model and profiling the host are independent.
 
 ```python
-import deep_jit as dj
+from deep_jit.adaptive.engine import Engine
 
-with dj.Engine(model=local_path, devices=["cpu"]) as engine:
+with Engine(model=local_path, devices=["cpu"]) as engine:
     engine.warmup("测试")
     for fragment in engine.generate("解释一下量子力学", max_new_tokens=16):
         print(fragment, end="", flush=True)

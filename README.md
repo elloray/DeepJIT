@@ -1,12 +1,10 @@
 # DeepJIT
 
-DeepJIT is a lightweight, header-only C++20 JIT runtime for **NVIDIA CUDA GPUs**, **HUAWEI Ascend (昇腾) NPUs** and optionally **Apple Core AI graphs**. It gives C++/Python extension authors a shared interface for compiling kernel source at runtime, caching the resulting binaries, loading them onto the device, and launching them with backend-specific options.
+DeepJIT is a lightweight, header-only C++20 JIT runtime for **NVIDIA CUDA GPUs** and **HUAWEI Ascend (昇腾) NPUs**. It gives C++/Python extension authors a shared interface for compiling kernel source at runtime, caching the resulting binaries, loading them onto the device, and launching them with backend-specific options.
 
-DeepJIT handles the JIT infrastructure so that kernel libraries can focus on their device code. Backends share runtime configuration, source hashing and in-memory and on-disk caches. Kernel source and compiler/launch options remain specific to the selected backend.
+DeepJIT handles the JIT infrastructure so that kernel libraries can focus on their device code. Both backends share runtime configuration, source and include hashing, in-memory and on-disk caches, and lazy initialization. Kernel source and compiler/launch options remain specific to the selected backend.
 
 **Main authors:** [@guyan364](https://github.com/guyan364), [@kurisu6912](https://github.com/kurisu6912), [@LyricZhao](https://github.com/LyricZhao).
-
-See [adaptive inference experiments](docs/adaptive/PROGRESS.md) for the optional hardware profiler, offline dense Qwen2 validation and [reproduction commands](docs/adaptive/BENCHMARKS.md). Run `python -m deep_jit.adaptive --help` from the repository root. Model weights are local only.
 
 ## Features
 
@@ -26,11 +24,10 @@ See [adaptive inference experiments](docs/adaptive/PROGRESS.md) for the optional
 
 | Backend | Device toolchain and runtime | Integration requirements |
 | --- | --- | --- |
-| [**Apple Core AI**](examples/coreai/README.md) | Graph authoring to an `.aimodel` bundle, load-time specialization and async execution. | Optional Python-hosted C++20 extension on Apple silicon, macOS 27+, pybind11 and coreai-core. See the [standalone build and example](examples/coreai/README.md). |
 | **CUDA** | NVCC compiles CUDA source to CUBIN; the CUDA Driver API loads and launches kernels. | CUDA headers 12.4+, NVCC 12.9+, and PyTorch with CUDA support. |
 | **Ascend** | Bisheng and ld.lld compile and link Ascend kernel source; ACL loads and launches kernels. | CANN with `bin/bisheng`, `bin/ld.lld`, and the Ascend `adv_api` headers; ACL headers and PyTorch with `torch_npu` runtime (`torch_npu` C++ headers/libraries are only needed on PyTorch < 2.13). |
 
-CUDA and Ascend require Linux, a C++20 compiler and standard library with `std::format` support, and the dependencies for the selected backend. The default GIL support also requires Python and pybind11. Consumers that manage the GIL themselves can disable it as described under [Integration](#integration). DeepJIT is intended to be embedded into your extension as a header-only dependency. CUDA consumers should compile with `TORCH_TARGET_VERSION=0x020a000000000000` and `USE_CUDA`. This targets PyTorch's stable ABI with PyTorch 2.10 as the minimum runtime version.
+The host environment must provide Linux, a C++20 compiler and standard library with `std::format` support, and the dependencies for the selected backend. The default GIL support also requires Python and pybind11; consumers that manage the GIL themselves can disable it as described under [Integration](#integration). DeepJIT is intended to be embedded into your extension as a header-only dependency. CUDA consumers should compile with `TORCH_TARGET_VERSION=0x020a000000000000` and `USE_CUDA`; this targets PyTorch's stable ABI with PyTorch 2.10 as the minimum runtime version.
 
 See [Integration](#integration) for setup, [CUDA](#cuda) for GPU usage, and [Ascend](#ascend) for NPU usage.
 
@@ -73,7 +70,6 @@ Cache filesystem operations run on an I/O worker with a separate timeout for eac
 | [`include/deep_jit/runtime/`](include/deep_jit/runtime/) | Shared runtime and configuration. |
 | [`include/deep_jit/backend/cuda/`](include/deep_jit/backend/cuda/) | CUDA compiler, device queries, kernel loading, and launch options. |
 | [`include/deep_jit/backend/ascend/`](include/deep_jit/backend/ascend/) | Ascend compiler/linker integration, device queries, kernel loading, and launch options. |
-| [`include/deep_jit/backend/coreai/`](include/deep_jit/backend/coreai/) | Optional Core AI graph backend, with its [Python bridge and routing policy](deep_jit/coreai/). |
 | [`include/deep_jit/cache/`](include/deep_jit/cache/) | In-memory and on-disk kernel caches. |
 | [`include/deep_jit/python_api.hpp`](include/deep_jit/python_api.hpp) | pybind11 registration for a consumer library's runtime. |
 | [`tests/`](tests/) | CUDA and Ascend integration tests, example extensions, and device kernels. |
