@@ -18,7 +18,7 @@ import numpy as np
 @cache
 def compiler_info():
     return json.dumps(dict(
-        bridge=2, coreai=version("coreai-core"), numpy=np.__version__,
+        bridge=3, coreai=version("coreai-core"), numpy=np.__version__,
         runtime=rt.ComputeUnitKind.__module__, system=platform.mac_ver()[0],
         build=platform.version(), arch=platform.machine(),
         sdk=subprocess.check_output(["xcrun", "--show-sdk-version"], text=True).strip(),
@@ -54,6 +54,11 @@ def save(directory, source, builder, meta, debug):
         program = ai.AIProgram(program)
     if not isinstance(program, ai.AIProgram):
         raise TypeError("builder must return an authoring.Module or AIProgram")
+    for entry, shapes in spec.get("static_shapes", {}).items():
+        program.set_static_shape_config(entry, {
+            tag: {name: tuple(dims) for name, dims in cfg.items()}
+            for tag, cfg in shapes.items()
+        })
     if spec.get("constraints"):
         from .layout import constrain
         for entry, tensors in spec["constraints"].items():
@@ -91,14 +96,32 @@ class Executable:
         self.model = model
         self.device = device
         self.functions = {}
+        self.errors = {}
         for name, states in graph["entries"].items():
-            fn = model.load_function(name)
-            if set(fn.desc.state_names) != set(states):
-                raise ValueError(f"{name} state descriptor mismatch: {fn.desc.state_names} vs {states}")
-            self.functions[name] = fn
+            try:
+                fn = model.load_function(name)
+                if set(fn.desc.state_names) != set(states):
+                    raise ValueError(f"{name} state descriptor mismatch: {fn.desc.state_names} vs {states}")
+                for key, schema in states.items():
+                    desc = fn.desc.state_descriptor(key)
+                    if [desc.dtype, *desc.shape] != schema:
+                        raise ValueError(f"{name}/{key} state type mismatch")
+                self.functions[name] = fn
+            except (RuntimeError, ValueError, KeyError) as exc:
+                # A partially successful shape family can still serve its other lengths.
+                if not graph.get("static_shapes"):
+                    raise
+                self.errors[name] = str(exc)
+        if not self.functions:
+            raise RuntimeError(f"no usable entries: {self.errors}")
+
+    def function(self, entry):
+        if entry in self.errors:
+            raise RuntimeError(f"failed to load {entry}: {self.errors[entry]}")
+        return self.functions[entry]
 
     async def invoke(self, entry, inputs, state):
-        fn = self.functions[entry]
+        fn = self.function(entry)
         bound = {k: rt.NDArray(np.require(v, requirements=["C", "A"])) if isinstance(v, np.ndarray) else v for k, v in inputs.items()}
         return await fn(bound, state=state)
 
