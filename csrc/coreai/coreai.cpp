@@ -5,10 +5,21 @@ namespace py = pybind11;
 using Jit = deep_jit::Runtime<deep_jit::CoreAI>;
 using Kernel = Jit::Kernel;
 
+#ifdef DJ_COREAI_WITH_CACHE
+extern "C" int32_t deep_jit_invalidate_ane_specialization(const char* path);
+#endif
+
 PYBIND11_MODULE(_deep_jit_coreai, m) {
+#ifdef DJ_COREAI_WITH_CACHE
+    m.def("_invalidate_ane_specialization", [](const std::string& path) {
+        return deep_jit_invalidate_ane_specialization(path.c_str());
+    }, py::call_guard<py::gil_scoped_release>());
+#endif
+
     py::class_<Kernel, std::shared_ptr<Kernel>>(m, "Kernel")
         .def_property_readonly("path", [](Kernel& k) { return k.path.string(); })
         .def_property_readonly("_executable", [](Kernel& k) { return *k.executable; })
+        .def_property_readonly("recovered", [](Kernel& k) { return k.executable->attr("recovered"); })
         .def_property_readonly("device", [](Kernel& k) { return k.executable->attr("device"); });
 
     // Python serializes compilation per instance. Draining dry-run workers

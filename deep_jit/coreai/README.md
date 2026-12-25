@@ -86,3 +86,21 @@ asyncio.run(run())
 * Await outstanding calls before releasing tensors, kernels and then the
   runtime. Dry-run compilation returns `(None, "queued")`. Release the runtime
   before interpreter shutdown to drain its workers.
+
+## Optional specialization recovery
+
+The default build has no Swift bridge. To enable targeted invalidation of an
+Apple Neural Engine specialization, run `csrc/coreai/build.sh --with-ane-cache`
+with the macOS 27 SDK, then start a fresh process. To use it explicitly,
+construct `Runtime(device="ane", invalidate_ane_cache=True)`. Requesting this
+option in a default build raises a configuration error. Alternatively, either
+build accepts `recovery_dir=path` to try a verified reopen in a child with a
+private temporary home. Use an existing writable directory. The two options
+are mutually exclusive and disabled by default.
+
+Only a matching `Foundation._GenericObjCError` during ANE function lookup
+qualifies for one retry under the asset lock. An entry family with a working
+function is never evicted. Neither method deletes DeepJIT assets or retries
+a launch. Inspect `kernel.recovered` and `runtime.load_recovery(kernel)` for the
+original load outcome. `deep_jit.coreai.verify_asset(directory)` checks the
+manifest, toolchain and asset before a diagnostic reopen.
