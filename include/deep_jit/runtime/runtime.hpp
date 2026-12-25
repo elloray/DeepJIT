@@ -127,7 +127,11 @@ private:
             auto entry = disk_cache.entry(name, key, first_root);
             try {
                 if (not entry.hit) {
-                    backend.compile(source, entry.path, env, config, options, extra_meta);
+                    // A manifest may bind the published artifact to this exact slot.
+                    if constexpr (requires { backend.compile_with_cache_key(source, entry.path, env, config, options, extra_meta, key); })
+                        backend.compile_with_cache_key(source, entry.path, env, config, options, extra_meta, key);
+                    else
+                        backend.compile(source, entry.path, env, config, options, extra_meta);
                     entry.commit();
                 }
                 if constexpr (load) {
@@ -136,6 +140,9 @@ private:
                     else
                         return Backend::load(entry.path, env);
                 } else {
+                    // Verify without loading while the next cache root is still available.
+                    if constexpr (requires { backend.verify_cache_entry(entry.path); })
+                        backend.verify_cache_entry(entry.path);
                     return entry.path;
                 }
             } catch (const std::exception& error) {
