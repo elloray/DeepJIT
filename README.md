@@ -1,16 +1,16 @@
 # DeepJIT
 
-DeepJIT is a lightweight, header-only C++20 JIT runtime for **NVIDIA CUDA GPUs** and **HUAWEI Ascend (昇腾) NPUs**. It gives C++/Python extension authors a shared interface for compiling kernel source at runtime, caching the resulting binaries, loading them onto the device, and launching them with backend-specific options.
+DeepJIT is a lightweight, header-only C++20 JIT runtime for **NVIDIA CUDA GPUs**, **HUAWEI Ascend (昇腾) NPUs** and **Apple GPUs with Metal**. It gives C++/Python extension authors a shared interface for compiling kernel source at runtime, caching the resulting binaries, loading them onto the device, and launching them with backend-specific options.
 
-DeepJIT handles the JIT infrastructure so that kernel libraries can focus on their device code. Both backends share runtime configuration, source and include hashing, in-memory and on-disk caches, and lazy initialization. Kernel source and compiler/launch options remain specific to the selected backend.
+DeepJIT handles the JIT infrastructure so that kernel libraries can focus on their device code. The backends share runtime configuration, source and include hashing, in-memory and on-disk caches, and lazy initialization. Kernel source and compiler/launch options remain specific to the selected backend.
 
 **Main authors:** [@guyan364](https://github.com/guyan364), [@kurisu6912](https://github.com/kurisu6912), [@LyricZhao](https://github.com/LyricZhao).
 
 ## Features
 
-- **CUDA and Ascend backends:** use `deep_jit::Runtime<deep_jit::CUDA>` or `deep_jit::Runtime<deep_jit::Ascend>` with the same compile/load/launch workflow.
+- **Backend selection.** Use `deep_jit::Runtime<Backend>` with `deep_jit::CUDA`, `deep_jit::Ascend` or `deep_jit::Metal` for the same compile/load/launch workflow.
 - **Kernel caching:** reuse loaded kernels in memory and compiled artifacts on disk. Cache keys account for source, tracked includes, compiler versions, effective compiler options, and an application-provided dependency signature.
-- **Distributed filesystems and shared caches:** share one cache directory across users, processes, and nodes to reuse compiled kernels. Both backends support local and distributed filesystems with the required POSIX filesystem semantics; see [Shared cache](#shared-cache) for configuration.
+- **Distributed filesystems and shared caches:** share one cache directory across users, processes, and nodes to reuse compiled kernels. The backends support local and distributed filesystems with the required POSIX filesystem semantics; see [Shared cache](#shared-cache) for configuration.
 - **Lazy initialization:** defer device and compiler discovery until the runtime is first used.
 - **PyTorch integration:** use the current PyTorch CUDA or `torch_npu` stream by default, and expose the configured runtime through pybind11 with `get_jit()`.
 - **Compilation controls and diagnostics:** configure runtime defaults and per-kernel overrides, inspect compilation metadata, and dump CUDA PTX/SASS or Ascend assembly. CUDA also supports a Python post-compilation hook.
@@ -26,14 +26,15 @@ DeepJIT handles the JIT infrastructure so that kernel libraries can focus on the
 | --- | --- | --- |
 | **CUDA** | NVCC compiles CUDA source to CUBIN; the CUDA Driver API loads and launches kernels. | CUDA headers 12.4+, NVCC 12.9+, and PyTorch with CUDA support. |
 | **Ascend** | Bisheng and ld.lld compile and link Ascend kernel source; ACL loads and launches kernels. | CANN with `bin/bisheng`, `bin/ld.lld`, and the Ascend `adv_api` headers; ACL headers and PyTorch with `torch_npu` runtime (`torch_npu` C++ headers/libraries are only needed on PyTorch < 2.13). |
+| **[Metal](#metal)** | Apple's Metal compiler builds a `.metallib` from Metal Shading Language (MSL). The GPU creates a compute pipeline at load time. | macOS 14+, Apple Clang, Metal Toolchain, [metal-cpp](https://developer.apple.com/metal/cpp/) and a Metal-capable GPU. |
 
-The host environment must provide Linux, a C++20 compiler and standard library with `std::format` support, and the dependencies for the selected backend. The default GIL support also requires Python and pybind11; consumers that manage the GIL themselves can disable it as described under [Integration](#integration). DeepJIT is intended to be embedded into your extension as a header-only dependency. CUDA consumers should compile with `TORCH_TARGET_VERSION=0x020a000000000000` and `USE_CUDA`; this targets PyTorch's stable ABI with PyTorch 2.10 as the minimum runtime version.
+All backends require a C++20 compiler and standard library with `std::format` support. CUDA and Ascend require Linux. The default GIL support also requires Python and pybind11; consumers that manage the GIL themselves can disable it as described under [Integration](#integration). DeepJIT is intended to be embedded into your extension as a header-only dependency. CUDA consumers should compile with `TORCH_TARGET_VERSION=0x020a000000000000` and `USE_CUDA`; this targets PyTorch's stable ABI with PyTorch 2.10 as the minimum runtime version.
 
-See [Integration](#integration) for setup, [CUDA](#cuda) for GPU usage, and [Ascend](#ascend) for NPU usage.
+See [Integration](#integration) for setup, [CUDA](#cuda) for NVIDIA GPUs, [Ascend](#ascend) for NPUs and [Metal](#metal) for Apple GPUs.
 
 ## Shared cache
 
-CUDA and Ascend use the same disk-cache implementation. It supports local and distributed filesystems that provide atomic directory rename within a filesystem and file/directory `fsync`. Builds use unique temporary directories, synchronize their contents, and publish complete entries through an atomic rename. Concurrent processes can compile the same entry and reuse the published result.
+All three backends use the same disk-cache implementation. It supports local and distributed filesystems that provide atomic directory rename within a filesystem and file/directory `fsync`. Builds use unique temporary directories, synchronize their contents, and publish complete entries through an atomic rename. Concurrent processes can compile the same entry and reuse the published result.
 
 Multiple users, processes, and nodes can point to the same cache directory:
 
@@ -70,11 +71,12 @@ Cache filesystem operations run on an I/O worker with a separate timeout for eac
 | [`include/deep_jit/runtime/`](include/deep_jit/runtime/) | Shared runtime and configuration. |
 | [`include/deep_jit/backend/cuda/`](include/deep_jit/backend/cuda/) | CUDA compiler, device queries, kernel loading, and launch options. |
 | [`include/deep_jit/backend/ascend/`](include/deep_jit/backend/ascend/) | Ascend compiler/linker integration, device queries, kernel loading, and launch options. |
+| [`include/deep_jit/backend/metal/`](include/deep_jit/backend/metal/) | Metal compiler, GPU selection, compute pipelines, and launch options. |
 | [`include/deep_jit/cache/`](include/deep_jit/cache/) | In-memory and on-disk kernel caches. |
 | [`include/deep_jit/python_api.hpp`](include/deep_jit/python_api.hpp) | pybind11 registration for a consumer library's runtime. |
-| [`tests/`](tests/) | CUDA and Ascend integration tests, example extensions, and device kernels. |
+| [`tests/`](tests/) | Backend integration tests, example extensions, and device kernels. |
 
-The root `CMakeLists.txt` is for debugging and IDE indexing. Integrate the headers into your own extension as described below; the projects under [`tests/test_cuda_proj/`](tests/test_cuda_proj/) and [`tests/test_ascend_proj/`](tests/test_ascend_proj/) provide working integration examples.
+The root `CMakeLists.txt` is for debugging and IDE indexing. Integrate the headers into your own extension as described below; the [CUDA](tests/test_cuda_proj/), [Ascend](tests/test_ascend_proj/) and [Metal](tests/test_metal_proj/) test projects provide working integration examples.
 
 ## Integration
 
@@ -109,7 +111,7 @@ The selected header exposes its backend type:
 using JIT = deep_jit::Runtime<deep_jit::CUDA>;
 ```
 
-For the Ascend header, use `deep_jit::Runtime<deep_jit::Ascend>` instead.
+Use `deep_jit::Runtime<deep_jit::Ascend>` for Ascend. For [Metal](#metal), include `<deep_jit/backend/metal/backend.hpp>` and use `deep_jit::Runtime<deep_jit::Metal>`.
 
 `create_lazy_jit` delays construction of the runtime until its first use. This also delays device and compiler discovery:
 
@@ -443,3 +445,59 @@ jit->launch(kernel, {}, output, value);
 The source must define one `__aicpu__ __global__` kernel returning `unsigned int`. AICPU uses `aicpu_flags` / `aicpu_linker_flags` from `CompilerOptions::default_options()` and ignores `arch`, `num_blocks`, and `num_ubuf_bytes`. Stream, timeout, and launch-blocking options still apply. The first AICPU load of each Runtime takes some time to set up device resources for future AICPU kernels. The bootstrap loader is compiled once and published to the disk cache, so later processes with the same toolkit and compiler reuse the cached build.
 
 Append AICPU compiler/linker options with `extra_aicpu_flags` / `extra_aicpu_linker_flags`; `extra_bisheng_flags` / `extra_linker_flags` apply only to AICore. Runtime defaults and per-compile extra flags are concatenated in that order.
+
+## Metal
+
+On macOS, verify the Metal Toolchain with `xcrun --sdk macosx metal --version`. Add the directory containing [`Metal/Metal.hpp`](https://github.com/apple/metal-cpp) to your include path. Define the two metal-cpp implementation macros in exactly one translation unit, before any Metal or Foundation C++ headers.
+
+### Compile and launch
+
+Save this example as `scale.cpp` in the repository root.
+
+```cpp
+#define NS_PRIVATE_IMPLEMENTATION
+#define MTL_PRIVATE_IMPLEMENTATION
+#include <deep_jit/backend/metal/backend.hpp>
+
+int main() {
+    auto jit = deep_jit::create_lazy_jit<deep_jit::Metal>(
+        deep_jit::Config(std::filesystem::current_path(), "MYLIB"));
+    const auto kernel = jit->compile("scale", R"(
+        kernel void scale(device float* data [[buffer(0)]],
+                          constant uint& count [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+            if (i < count)
+                data[i] *= 2.0f;
+        }
+    )");
+
+    const uint32_t count = 100;
+    auto buffer = NS::TransferPtr(jit->device.get()->newBuffer(
+        count * sizeof(float), MTL::ResourceStorageModeShared));
+    auto data = static_cast<float*>(buffer->contents());
+    for (uint32_t i = 0; i < count; ++i)
+        data[i] = i;
+
+    jit->launch(kernel, {
+        .grid_dim = MTL::Size((count + 63) / 64, 1, 1),
+        .block_dim = MTL::Size(64, 1, 1),
+    }, buffer.get(), count);
+    return data[99] == 198.0f ? 0 : 1;
+}
+```
+
+```sh
+# METAL_CPP_DIR points to the metal-cpp checkout.
+clang++ -std=c++20 -O2 -mmacosx-version-min=14.0 -fblocks -DDJ_DISABLE_GIL=1 \
+    -Iinclude -isystem "$METAL_CPP_DIR" scale.cpp -framework Metal -framework Foundation -o scale
+./scale
+python3 tests/test_metal.py
+```
+
+`compile_without_load` builds the library without opening a GPU. `compile` also loads a library with one exported compute kernel on the default device. The disk cache holds the MSL source, library and metadata. The runtime keeps the loaded pipeline in memory.
+
+Compiler defaults are `-O3`, fast math off and MSL 3.1. Set `MYLIB_JIT_METAL_STANDARD` to select the language version or `MYLIB_JIT_METAL_COMPILER` to override the compiler path for this example. Per-call `optimize_level` and `fast_math` override the runtime defaults. `metal_flags` replaces the free-form flag list and `extra_metal_flags` appends to it.
+
+`grid_dim` counts threadgroups and `block_dim` counts threads per group. Pass buffers and small, trivially copyable constants in consecutive `[[buffer(i)]]` order starting at zero. Match the MSL layout and size. The caller must ensure that each buffer is large enough for all accesses by the kernel. Use `num_smem_bytes` for dynamic `[[threadgroup(0)]]` storage in multiples of 16 bytes.
+
+By default, `launch` waits for completion and checks command-buffer errors. To batch work, pass a live `MTL::ComputeCommandEncoder*` in `.encoder`. The caller then ends encoding, submits the command buffer, checks completion and synchronizes CPU access. See the [standalone C++ tests](tests/test_metal_proj/main.cpp).

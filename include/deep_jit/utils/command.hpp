@@ -23,7 +23,17 @@ inline std::string call_external_command(std::string command, bool print_command
     DJ_HOST_ASSERT(timeout.count() >= 0, "command timeout must not be negative");
     if (print_command) std::printf("Running command: %s\n", command.c_str());
     int fd[2];
+#if defined(__APPLE__) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 270000
+    // Darwin gained pipe2 in macOS 27.
+    DJ_HOST_ASSERT(pipe(fd) == 0, "command pipe failed");
+    if (fcntl(fd[0], F_SETFD, FD_CLOEXEC) == -1 or fcntl(fd[1], F_SETFD, FD_CLOEXEC) == -1) {
+        close(fd[0]);
+        close(fd[1]);
+        DJ_PANIC("failed to set close-on-exec on command pipe");
+    }
+#else
     DJ_HOST_ASSERT(pipe2(fd, O_CLOEXEC) == 0, "command pipe failed");
+#endif
     pid_t pid = -1;
     try {
         DJ_HOST_ASSERT(fcntl(fd[0], F_SETFL, O_NONBLOCK) == 0, "nonblocking pipe failed");

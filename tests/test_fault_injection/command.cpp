@@ -33,13 +33,14 @@ int main(int argc, char** argv) {
     assert(call_external_command("printf first >&2; printf second") == "firstsecond");
     assert(call_external_command("printf 'a\\000b'") == std::string("a\0b", 3));
     assert(call_external_command("sleep 0.05; printf done", false, 0ms) == "done");
-    for (const auto* command : {"exec sleep infinity", "exec 1>&- 2>&-; exec sleep infinity",
-                               "while :; do echo progress; sleep 0.01; done", "sleep infinity & exit 0"})
+    // Longer than the suite watchdog. BSD sleep does not accept "infinity".
+    for (const auto* command : {"exec sleep 60", "exec 1>&- 2>&-; exec sleep 60",
+                               "while :; do echo progress; sleep 0.01; done", "sleep 60 & exit 0"})
         expect_failure(command, "command timed out after 100 ms", 100ms);
     expect_failure("mkfifo " + (root / "fifo").string() + "; exec cat " + (root / "fifo").string(),
                    "command timed out after 100 ms", 100ms);
     const auto pid_file = root / "child.pid";
-    expect_failure("echo $$ > " + pid_file.string() + "; exec sleep infinity",
+    expect_failure("echo $$ > " + pid_file.string() + "; exec sleep 60",
                    "command timed out after 100 ms", 100ms);
     const auto child = std::stoi(read(pid_file));
     const auto deadline = std::chrono::steady_clock::now() + 1s;
@@ -59,7 +60,7 @@ int main(int argc, char** argv) {
     assert(std::stoi(call_external_command("ps -o pgid= -p $$")) == ::getpgrp());
     struct sigaction action{}, previous{};
     action.sa_handler = [](int) { interrupted = 1; };
-    ::sigemptyset(&action.sa_mask);
+    sigemptyset(&action.sa_mask);
     action.sa_flags = SA_RESTART;
     assert(::sigaction(SIGINT, &action, &previous) == 0);
     expect_failure("kill -INT 0", "exit code 130");
